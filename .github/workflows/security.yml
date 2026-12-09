@@ -1,0 +1,287 @@
+# Path in your repo: .github/workflows/appsec-security-review.yml
+# APPSEC-ADV-04: SAST, SCA, secrets and DAST with a single release gate.
+# Stage 1: static checks (read files only, no running app)
+# Stage 2: build
+# Stage 3: dynamic test (needs the built app running)
+# Stage 4: release gate
+name: appsec-security-review
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appsec-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # CHECK THESE FOUR AGAINST YOUR REPO
+  PYTHON_VERSION: "3.11"
+  REQUIREMENTS_FILE: requirements.txt
+  APP_START_CMD: python app.py
+  APP_PORT: "5000"
+  # Pinned scanner
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+
+jobs:
+  sast:
+    name: Stage 1 - SAST (source code)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Semgrep
+        run: |
+          pip install semgrep
+          mkdir -p reports
+          semgrep --version | tee reports/tool-version.txt
+
+      - name: Scan with Semgrep CLI (no platform token)
+        run: |
+          semgrep scan --config p/python --config p/flask --config p/security-audit \
+            --metrics=off --json --output reports/semgrep.json .
+
+      - name: Gate on high-severity findings
+        run: |
+          scanned=$(jq '.paths.scanned | length' reports/semgrep.json)
+          blocking=$(jq '[.results[] | select(.extra.severity | IN("ERROR","HIGH","CRITICAL"))] | length' reports/semgrep.json)
+          jq -r '.results[] | "\(.extra.severity)  \(.check_id)  \(.path):\(.start.line)"' reports/semgrep.json
+          echo "SAST: files scanned=$scanned, blocking findings=$blocking" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$scanned" -gt 0 ] && [ "$blocking" -eq 0 ]
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sast-semgrep
+          path: reports/
+          retention-days: 30
+          if-no-files-found: warn
+
+  sca:
+    name: Stage 1 - SCA (dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install pip-audit
+        run: |
+          pip install pip-audit
+          mkdir -p reports
+          pip-audit --version | tee reports/tool-version.txt
+
+      - name: Audit dependencies
+        run: |
+          # Only approved, unexpired exceptions are applied.
+          # Columns: tool,id,owner,approver,expires,reason
+          args=()
+          today=$(date -u +%F)
+          if [ -f .security/exceptions.csv ]; then
+            while IFS=, read -r tool id owner approver expires reason || [ -n "$tool" ]; do
+              [ "$tool" = "pip-audit" ] || continue
+              if [ -n "$id" ] && [ -n "$owner" ] && [ -n "$approver" ] \
+                 && [[ "$expires" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] \
+                 && [[ ! "$expires" < "$today" ]]; then
+                echo "Applying exception $id (approver: $approver, expires: $expires)"
+                args+=(--ignore-vuln "$id")
+              else
+                echo "::warning::Exception '$id' is incomplete or expired and was NOT applied"
+              fi
+            done < <(tr -d '\r' < .security/exceptions.csv)
+          fi
+          pip-audit -r "$REQUIREMENTS_FILE" --format json --output reports/pip-audit.json "${args[@]}"
+
+      - name: Summarize findings
+        if: always()
+        run: |
+          if [ -s reports/pip-audit.json ]; then
+            jq -r '.dependencies[] | . as $d | (.vulns // [])[] | "\($d.name) \($d.version)  \(.id)  fix: \(.fix_versions | join(" "))"' reports/pip-audit.json
+          else
+            echo "SCA: no report produced. Treat as TOOL ERROR; the gate blocks." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: sca-pip-audit
+          path: reports/
+          retention-days: 30
+          if-no-files-found: warn
+
+  secrets:
+    name: Stage 1 - Secrets (git history)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Gitleaks (checksum verified)
+        run: |
+          file="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$file" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$file"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$file" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP" gitleaks
+          mkdir -p reports
+          "$RUNNER_TEMP/gitleaks" version | tee reports/tool-version.txt
+
+      - name: Scan this branch's history (values redacted)
+        run: |
+          "$RUNNER_TEMP/gitleaks" git --log-opts=HEAD --redact --verbose \
+            --report-format sarif --report-path reports/gitleaks.sarif .
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: secrets-gitleaks
+          path: reports/
+          retention-days: 30
+          if-no-files-found: warn
+
+  build:
+    name: Stage 2 - Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Build dependency packages
+        run: pip wheel -r "$REQUIREMENTS_FILE" -w wheelhouse
+
+      - name: Check the source compiles
+        run: python -m compileall -q .
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-build
+          path: wheelhouse/
+          retention-days: 1
+          if-no-files-found: error
+
+  dast:
+    name: Stage 3 - DAST (running app)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: wheelhouse
+
+      - name: Install from the build output
+        run: pip install --no-index --find-links wheelhouse -r "$REQUIREMENTS_FILE"
+
+      - name: Start ephemeral app on the runner
+        run: |
+          mkdir -p reports
+          nohup $APP_START_CMD > reports/app.log 2>&1 &
+          echo $! > "$RUNNER_TEMP/app.pid"
+          for _ in $(seq 1 30); do
+            curl -s -o /dev/null "http://127.0.0.1:${APP_PORT}/" && exit 0
+            sleep 2
+          done
+          echo "App did not answer on 127.0.0.1:${APP_PORT}"
+          cat reports/app.log
+          exit 1
+
+      - name: ZAP baseline against 127.0.0.1 only
+        run: |
+          mkdir -p zap && chmod 777 zap
+          docker pull -q ghcr.io/zaproxy/zaproxy:stable
+          docker image inspect --format '{{index .RepoDigests 0}}' \
+            ghcr.io/zaproxy/zaproxy:stable | tee reports/tool-version.txt
+          code=0
+          docker run --rm --name zap --network host -v "$PWD/zap:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+            -t "http://127.0.0.1:${APP_PORT}" -m 2 -J zap.json -r zap.html -w zap.md || code=$?
+          echo "ZAP exit code: $code"
+          # 0 = clean, 1 = FAIL rule hit, 2 = warnings only, anything else = tool error
+          case "$code" in 0|1|2) ;; *) echo "DAST tool error"; exit 1 ;; esac
+          [ -s zap/zap.json ] || { echo "DAST produced no report"; exit 1; }
+          sites=$(jq '.site | length' zap/zap.json)
+          high=$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) >= 3)] | length' zap/zap.json)
+          medium=$(jq '[.site[]?.alerts[]? | select((.riskcode | tonumber) == 2)] | length' zap/zap.json)
+          echo "DAST: sites=$sites, high=$high (blocking), medium=$medium (ticket required)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$code" -ne 1 ] && [ "$sites" -gt 0 ] && [ "$high" -eq 0 ]
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f zap >/dev/null 2>&1 || true
+          if [ -f "$RUNNER_TEMP/app.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/app.pid")" 2>/dev/null || true
+          fi
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: dast-zap
+          path: |
+            reports/
+            zap/
+          retention-days: 30
+          if-no-files-found: warn
+
+  security-gate:
+    name: security-gate
+    if: always()
+    needs: [sast, sca, secrets, build, dast]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Block unless every check succeeded
+        env:
+          SAST: ${{ needs.sast.result }}
+          SCA: ${{ needs.sca.result }}
+          SECRETS: ${{ needs.secrets.result }}
+          BUILD: ${{ needs.build.result }}
+          DAST: ${{ needs.dast.result }}
+        run: |
+          {
+            echo "| Stage | Check | What it tests | Needs a running app? | Result |"
+            echo "|---|---|---|---|---|"
+            echo "| 1 Static | SAST (Semgrep) | Our source code | No | $SAST |"
+            echo "| 1 Static | SCA (pip-audit) | Third-party packages | No | $SCA |"
+            echo "| 1 Static | Secrets (Gitleaks) | Keys and passwords in git history | No | $SECRETS |"
+            echo "| 2 Build | Build | The app can be packaged | No | $BUILD |"
+            echo "| 3 Dynamic | DAST (ZAP baseline) | HTTP responses of the live app | Yes, after build | $DAST |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for result in "$SAST" "$SCA" "$SECRETS" "$BUILD" "$DAST"; do
+            [ "$result" = "success" ] || { echo "Gate: BLOCKED"; exit 1; }
+          done
+          echo "Gate: PASSED"
